@@ -1,0 +1,391 @@
+# ================================================================
+# ONE-CELL GOOGLE COLAB PIPELINE: AISI 1045, AISI 304, AA 6061-T6
+# Physics-guided structural learning | Ra minimization, MRR maximization
+# IMPORTANT: Synthetic methodological testbed; no empirical calibration.
+# ================================================================
+import os, sys, subprocess, importlib.util
+os.environ['OMP_NUM_THREADS']='2'; os.environ['OPENBLAS_NUM_THREADS']='2'; os.environ['MKL_NUM_THREADS']='2'
+SMOKE=os.getenv('TURNING_SMOKE')=='1'  # local developer test only
+for package,module in [('numpy','numpy'),('pandas','pandas'),('scipy','scipy'),('scikit-learn','sklearn'),('matplotlib','matplotlib'),('openpyxl','openpyxl'),('xgboost','xgboost'),('catboost','catboost'),('shap','shap'),('pymoo','pymoo')]:
+    if importlib.util.find_spec(module) is None and not (SMOKE and module=='pymoo'):
+        subprocess.check_call([sys.executable,'-m','pip','-q','install',package])
+import json, time, shutil, platform
+from pathlib import Path
+from itertools import product
+import numpy as np
+import pandas as pd
+from scipy.stats import qmc
+from sklearn.model_selection import GroupShuffleSplit, StratifiedGroupKFold
+from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler, PolynomialFeatures
+from sklearn.linear_model import Ridge, LinearRegression
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.gaussian_process import GaussianProcessRegressor
+from sklearn.gaussian_process.kernels import ConstantKernel,RBF,WhiteKernel
+from xgboost import XGBRegressor
+from catboost import CatBoostRegressor
+import shap
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+try:
+    from google.colab import files
+    IN_COLAB=True
+except ImportError: IN_COLAB=False
+try:
+    from pymoo.core.problem import Problem
+    from pymoo.algorithms.moo.nsga2 import NSGA2
+    from pymoo.optimize import minimize
+    from pymoo.operators.crossover.sbx import SBX
+    from pymoo.operators.mutation.pm import PM
+    HAVE_PYMOO=True
+except ImportError:
+    HAVE_PYMOO=False
+    if not SMOKE: raise
+
+# 0. Configuration: change QUICK to FULL for the expanded experiment.
+MODE='QUICK'
+SEED=42; N=500; FOLDS=5
+BOPT=48 if MODE=='QUICK' else 128
+BAUD=500; POP=64 if MODE=='QUICK' else 100; GEN=80 if MODE=='QUICK' else 200
+RUNS=3 if MODE=='QUICK' else 20; REF=8192 if MODE=='QUICK' else 32768
+NSHAP=100; RISKS=[0.,.5,1.,2.]; WEIGHTS=[.9,.75,.6,.5,.4,.25,.1]
+D,L,RADIUS=50.,50.,.8; P_TARGET=.95
+# Hypothetical scenario limits, NOT machine/tool manufacturer specifications.
+LIMITS={'VB_mm':.15,'T_C':550.,'Power_kW':2.5,'RPM':3000.}
+if SMOKE:
+    N=60; FOLDS=3; BOPT=8; BAUD=12; POP=12; GEN=3; RUNS=1; REF=128; NSHAP=6; RISKS=[0.,1.]; WEIGHTS=[.75,.5,.25]
+ROOT=Path('/content/turning_results' if IN_COLAB else '/mnt/data/turning_results')
+OUT=ROOT/time.strftime('%Y%m%d_%H%M%S'); OUT.mkdir(parents=True,exist_ok=True)
+FIG=OUT/'figures'; FIG.mkdir(); TAB=OUT/'tables'; TAB.mkdir(); TABLES={}
+plt.rcParams.update({'figure.dpi':120,'savefig.dpi':300,'font.size':10,'axes.spines.top':False,'axes.spines.right':False})
+def log(s): print('\n'+str(s),flush=True)
+def save(name,data):
+    d=pd.DataFrame(data).copy(); TABLES[name]=d; d.to_csv(TAB/f'{name}.csv',index=False); return d
+def figure(name):
+    plt.tight_layout(); plt.savefig(FIG/f'{name}.png',bbox_inches='tight'); plt.savefig(FIG/f'{name}.pdf',bbox_inches='tight'); plt.close()
+
+# 1. Material assumptions, analytical equations, nonlinear synthetic generator.
+# Material descriptors are illustrative nominal values; empirical coefficients are invented
+# for the controlled simulation, not measured or fitted to literature data.
+MAT=pd.DataFrame([
+ ['AISI 1045',200.,49.8,625.,205.,7.85,80.,160.,1800.,230.,.034,.35,120.],
+ ['AISI 304',170.,16.2,515.,193.,8.,80.,150.,2250.,280.,.049,.60,110.],
+ ['AA 6061-T6',95.,167.,310.,69.,2.70,120.,350.,850.,145.,.021,.45,240.]
+],columns=['Material','HB','k_W_mK','UTS_MPa','E_GPa','density_g_cm3','Vc_min','Vc_max','kc0_assumed','thermal_assumed','wear_assumed','adhesion_assumed','vref_assumed']).set_index('Material')
+MATS=list(MAT.index); X=['Vc_m_min','Feed_mm_rev','Depth_mm']; PROP=['HB','k_W_mK']; Y=['Force_N','T_C','VB_mm','Ra_um']
+# Shared speed support 120–150 m/min is a simulation assumption, not a machining recommendation.
+CL=np.array([MAT.Vc_min.max(),.08,.5]); CH=np.array([MAT.Vc_max.min(),.25,1.5])
+def bounds(m): return np.array([MAT.loc[m,'Vc_min'],.08,.5]),np.array([MAT.loc[m,'Vc_max'],.25,1.5])
+def lhs(n,lo,hi,seed): return qmc.scale(qmc.LatinHypercube(d=3,seed=seed).random(n),lo,hi)
+def props(m,n): return np.tile(MAT.loc[m,PROP].to_numpy(float),(n,1))
+def unpack(x): return x[...,0],x[...,1],x[...,2]
+def physics(x):
+    v,f,a=unpack(x); rpm=1000*v/(np.pi*(D-a)); t=60*L/(f*rpm)
+    return rpm,t,1000*f*f/(32*RADIUS),v*f*a
+# Mean cutting diameter D-ap is used for exact annular volume/time consistency.
+def simulate(x,m,noise=None,shift=False):
+    p=MAT.loc[m]; v,f,a=unpack(x); _,t,ideal,_=physics(x); z=v/p.vref_assumed
+    if noise is None: noise=np.zeros((len(x),4))
+    F=p.kc0_assumed*f*a*(f/.15)**(-.22)*z**(-.10)*(1+.06*(a-1)**2)*np.exp(noise[:,0])
+    T=25+p.thermal_assumed*z**.60*(F/200)**.30*(50/p.k_W_mK)**.16*(t/25)**.08*np.exp(noise[:,1])
+    W=(.009+p.wear_assumed*z**1.3*(T/300)**1.15*(t/25)**.45*a**.20)*np.exp(noise[:,2])
+    R=ideal+p.adhesion_assumed*np.exp(-((z-.72)/.38)**2)+2.3*W+.13*(F/200)**.65+.08*(a-1)**2+.055*np.maximum(z-1.25,0)**2+noise[:,3]
+    if shift: F*=1.08; T=25+(T-25)*1.12; W*=1.20; R+=.10+.10*(f/.15)**1.4+.04*(a-1)**2
+    return np.column_stack([F,T,W,np.maximum(.02,R)])
+log('1/10 Generating synthetic data and EDA')
+frames=[]; rng=np.random.default_rng(SEED)
+for j,m in enumerate(MATS):
+    lo,hi=bounds(m); x=lhs(N,lo,hi,SEED+j); batch=np.arange(N)//10
+    # Shared synthetic batch effects create a genuine group-splitting requirement.
+    noise=rng.normal(size=(N,4))*[.045,.045,.075,.065]+rng.normal(size=(batch.max()+1,4))[batch]*[.025,.025,.045,.035]
+    y=simulate(x,m,noise); rpm,t,ideal,mrr=physics(x)
+    d=pd.DataFrame(x,columns=X); d['Material']=m; d['Batch']=[f'M{j+1}_B{b:03d}' for b in batch]
+    d['Sample_ID']=[f'M{j+1}_{i+1:04d}' for i in range(N)]; d['Source']='SYNTHETIC_UNCALIBRATED'
+    for c in ['HB','k_W_mK','UTS_MPa','E_GPa','density_g_cm3']: d[c]=MAT.loc[m,c]
+    d[Y]=y; d['RPM']=rpm; d['Time_s']=t; d['Ra_ideal_um']=ideal; d['MRR_cm3_min']=mrr; d['Power_kW']=y[:,0]*x[:,0]/60000; d['Ra_residual_um']=y[:,3]-ideal; frames.append(d)
+DATA=pd.concat(frames,ignore_index=True)
+assert not DATA.isna().any().any() and DATA.Sample_ID.is_unique
+volume=np.pi/4*(D**2-(D-2*DATA.Depth_mm)**2)*L/1000
+assert np.allclose(volume/(DATA.Time_s/60),DATA.MRR_cm3_min)
+save('01_material_assumptions',MAT.reset_index())
+rows=[]
+for m,g in DATA.groupby('Material'):
+    for c in X+Y+['Time_s','Power_kW','MRR_cm3_min']:
+        rows.append({'Material':m,'Variable':c,'Mean':g[c].mean(),'SD':g[c].std(),'Min':g[c].min(),'Max':g[c].max()})
+save('03_descriptive_statistics',rows)
+for m,g in DATA.groupby('Material'): plt.scatter(g.Ra_um,g.MRR_cm3_min,s=10,alpha=.6,label=m)
+plt.xlabel('Ra (µm)'); plt.ylabel('MRR (cm³/min)'); plt.legend(); figure('01_raw_tradeoff')
+for m,g in DATA.groupby('Material'):
+    c=g[X+Y+['MRR_cm3_min','Power_kW']].corr(); plt.figure(figsize=(9,7)); plt.imshow(c,vmin=-1,vmax=1,cmap='coolwarm'); plt.colorbar(); plt.xticks(range(len(c)),c.columns,rotation=65,ha='right'); plt.yticks(range(len(c)),c.columns); figure('02_corr_'+m.replace(' ','_'))
+
+# 2. Group-disjoint holdout and grouped CV, stratified across material grades.
+log('2/10 Grouped splitting')
+tr=[]; te=[]
+for j,m in enumerate(MATS):
+    idx=np.flatnonzero(DATA.Material.to_numpy()==m)
+    a,b=next(GroupShuffleSplit(n_splits=1,test_size=.2,random_state=SEED+j).split(idx,groups=DATA.iloc[idx].Batch)); tr.extend(idx[a]); te.extend(idx[b])
+TRAIN=DATA.iloc[sorted(tr)].reset_index(drop=True); TEST=DATA.iloc[sorted(te)].reset_index(drop=True)
+assert not set(TRAIN.Batch)&set(TEST.Batch)
+DATA['Split']=np.where(DATA.index.isin(tr),'train','test'); save('02_synthetic_dataset',DATA); save('04_split_assignments',DATA[['Sample_ID','Material','Batch','Split']])
+CV=list(StratifiedGroupKFold(n_splits=FOLDS,shuffle=True,random_state=SEED).split(TRAIN,TRAIN.Material,TRAIN.Batch))
+
+# 3. Structural causal model: positive log-state equations + ideal Ra residual.
+# Smooth ridge-regularized quadratic node models permit vectorized bootstrap inference.
+def basis(*zs):
+    z=np.broadcast_arrays(*zs); return np.stack([np.ones_like(z[0]),*z,*[z[i]*z[j] for i in range(len(z)) for j in range(i,len(z))]],axis=-1)
+def lr(a,b): return np.log(np.maximum(a,1e-9)/b)
+def features(node,x,p,F=None,T=None,W=None):
+    v,f,a=unpack(x); h,k=p[...,0],p[...,1]; _,t,_,_=physics(x)
+    zv,zf,za,zh,zk=lr(v,150),lr(f,.15),lr(a,1),lr(h,180),lr(k,50)
+    if node==0: return basis(zv,zf,za,zh,zk)
+    if node==1: return basis(zv,lr(F,200),zk,lr(t,25))
+    if node==2: return basis(zv,za,lr(T,300),lr(t,25),zh,zk)
+    return basis(zv,zf,za,zh,zk,lr(F,200),lr(T,300),lr(W,.04))
+def node_data(d):
+    x=d[X].to_numpy(float); p=d[PROP].to_numpy(float); F,T,W,R=d[Y].to_numpy(float).T; _,f,a=unpack(x); ideal=physics(x)[2]
+    return [features(0,x,p),features(1,x,p,F),features(2,x,p,F,T),features(3,x,p,F,T,W)],[np.log(F/(f*a)),np.log(T-25),np.log(W),R-ideal]
+def solve(A,y,alpha):
+    reg=np.eye(len(y))*alpha; reg[0,0]=0; return np.linalg.solve(A+reg,y)
+def fit_chain(d,alpha):
+    fs,ys=node_data(d); return [solve(A.T@A,A.T@y,alpha) for A,y in zip(fs,ys)]
+def pack(chains): return [np.stack([c[j] for c in chains]) for j in range(4)]
+def forward(x,p,betas,noise=None):
+    B=len(betas[0]); x=np.asarray(x,float)[None,:,:]; p=np.asarray(p,float)[None,:,:]
+    if noise is None: noise=np.zeros((B,4))
+    v,f,a=unpack(x); ideal=physics(x)[2]
+    def calc(j,F=None,T=None,W=None): return np.einsum('bnd,bd->bn',features(j,x,p,F,T,W),betas[j],optimize=True)+noise[:,j,None]
+    F=f*a*np.exp(np.clip(calc(0),-5,11)); T=25+np.exp(np.clip(calc(1,F),-5,9)); W=np.exp(np.clip(calc(2,F,T),-12,1)); R=np.maximum(.02,ideal+calc(3,F,T,W))
+    return np.stack([F,T,W,R],axis=-1)
+def point(d,c): return forward(d[X].to_numpy(),d[PROP].to_numpy(),pack([c]))[0]
+def residuals(d,c):
+    fs,ys=node_data(d); return np.column_stack([y-A@b for A,y,b in zip(fs,ys,c)])
+def metrics(y,p): return {'n':len(y),'MAE':mean_absolute_error(y,p),'RMSE':np.sqrt(mean_squared_error(y,p)),'R2':r2_score(y,p) if len(y)>1 else np.nan}
+
+# 4. Model benchmarking and end-to-end held-out evaluation.
+log('3/10 Benchmarking models')
+FACT={
+ 'Linear':lambda:make_pipeline(StandardScaler(),LinearRegression()),
+ 'RSM':lambda:make_pipeline(StandardScaler(),PolynomialFeatures(2,include_bias=False),Ridge(alpha=1)),
+ 'RF':lambda:RandomForestRegressor(n_estimators=150 if not SMOKE else 15,min_samples_leaf=3,n_jobs=2,random_state=SEED),
+ 'XGBoost':lambda:XGBRegressor(n_estimators=200 if not SMOKE else 15,max_depth=3,learning_rate=.05,subsample=.85,colsample_bytree=.9,reg_lambda=3,n_jobs=2,random_state=SEED),
+ 'CatBoost':lambda:CatBoostRegressor(iterations=250 if not SMOKE else 15,depth=4,learning_rate=.05,verbose=False,thread_count=2,random_seed=SEED,allow_writing_files=False),
+ 'GPR':lambda:make_pipeline(StandardScaler(),GaussianProcessRegressor(kernel=ConstantKernel(1)*RBF(1.5)+WhiteKernel(.05),optimizer=None,normalize_y=True,random_state=SEED)),
+ 'Hybrid_XGB':lambda:XGBRegressor(n_estimators=200 if not SMOKE else 15,max_depth=3,learning_rate=.05,reg_lambda=3,n_jobs=2,random_state=SEED),
+ 'Pooled_ID_RSM':lambda:make_pipeline(StandardScaler(),PolynomialFeatures(2,include_bias=False),Ridge(alpha=1)),
+ 'Separate_RSM':lambda:make_pipeline(StandardScaler(),PolynomialFeatures(2,include_bias=False),Ridge(alpha=1))}
+ALPHAS=[.01,.1,1.,10.]
+def flat_x(d,identity=False):
+    a=d[X+PROP].to_numpy(float)
+    return np.column_stack([a,*[(d.Material==m).to_numpy(float) for m in MATS]]) if identity else a
+def flat_predict(name,a,b):
+    if name=='Ideal_Ra': return b.Ra_ideal_um.to_numpy()
+    if name=='Separate_RSM':
+        out=np.full(len(b),np.nan)
+        for m in b.Material.unique():
+            t=a[a.Material==m]; mask=b.Material.to_numpy()==m
+            if len(t)==0: raise ValueError('Missing material in training')
+            model=FACT[name](); model.fit(t[X],t.Ra_um); out[mask]=model.predict(b.loc[mask,X])
+        return np.maximum(.02,out)
+    if name=='GPR' and len(a)>400: a=a.sample(400,random_state=SEED)
+    residual=name=='Hybrid_XGB'; identity=name=='Pooled_ID_RSM'; model=FACT[name]()
+    model.fit(flat_x(a,identity),a.Ra_residual_um if residual else a.Ra_um)
+    return np.maximum(.02,model.predict(flat_x(b,identity))+(b.Ra_ideal_um.to_numpy() if residual else 0))
+rows=[]
+for fold,(i,j) in enumerate(CV,1):
+    print(' CV fold',fold,flush=True); a,b=TRAIN.iloc[i],TRAIN.iloc[j]
+    for name in ['Ideal_Ra',*FACT]: rows.append({'Fold':fold,'Model':name,**metrics(b.Ra_um,flat_predict(name,a,b))})
+    for alpha in ALPHAS: rows.append({'Fold':fold,'Model':f'Structural_{alpha:g}',**metrics(b.Ra_um,point(b,fit_chain(a,alpha))[:,3])})
+CVM=save('05_cv_metrics',rows); SUMMARY=save('06_cv_summary',CVM.groupby('Model').agg(CV_RMSE=('RMSE','mean'),CV_RMSE_SD=('RMSE','std'),CV_MAE=('MAE','mean'),CV_R2=('R2','mean')).reset_index().sort_values('CV_RMSE'))
+SELECTED=SUMMARY[SUMMARY.Model.str.startswith('Structural_')].iloc[0].Model; ALPHA=float(SELECTED.split('_')[1]); BASE=fit_chain(TRAIN,ALPHA)
+print('Best overall CV:',SUMMARY.iloc[0].Model,'| Smooth optimization model:',SELECTED,flush=True)
+rows=[]; pp=TEST[['Sample_ID','Material','Batch','Ra_um']].copy(); state=point(TEST,BASE)
+for name in ['Ideal_Ra',*FACT,SELECTED]:
+    p=state[:,3] if name==SELECTED else flat_predict(name,TRAIN,TEST); pp[name]=p
+    for m in ['ALL',*MATS]:
+        mask=np.ones(len(TEST),bool) if m=='ALL' else TEST.Material.to_numpy()==m; rows.append({'Model':name,'Material':m,**metrics(TEST.Ra_um.to_numpy()[mask],p[mask])})
+save('07_holdout_metrics',rows); save('08_holdout_predictions',pp)
+rows=[]
+for k,c in enumerate(Y):
+    for m in ['ALL',*MATS]:
+        mask=np.ones(len(TEST),bool) if m=='ALL' else TEST.Material.to_numpy()==m; rows.append({'State':c,'Material':m,**metrics(TEST[c].to_numpy()[mask],state[mask,k])})
+save('09_end_to_end_state_metrics',rows)
+s=SUMMARY.sort_values('CV_RMSE',ascending=False); plt.figure(figsize=(9,5)); plt.barh(s.Model,s.CV_RMSE,xerr=s.CV_RMSE_SD); plt.xlabel('Grouped CV RMSE (µm)'); figure('03_benchmark')
+plt.figure(figsize=(5,5))
+for m in MATS:
+    mask=TEST.Material==m; plt.scatter(TEST.loc[mask,'Ra_um'],state[mask,3],s=15,label=m,alpha=.6)
+lim=[0,max(TEST.Ra_um.max(),state[:,3].max())*1.05]; plt.plot(lim,lim,'k--'); plt.xlabel('Simulated Ra (µm)'); plt.ylabel('Predicted Ra (µm)'); plt.legend(); figure('04_actual_predicted')
+for m in MATS:
+    mask=TEST.Material==m; plt.scatter(state[mask,3],TEST.loc[mask,'Ra_um']-state[mask,3],s=15,label=m,alpha=.6)
+plt.axhline(0,color='k',linestyle='--'); plt.xlabel('Predicted Ra (µm)'); plt.ylabel('Residual (µm)'); plt.legend(); figure('05_residuals')
+
+# 5. Leave-one-material-out: full domain and shared speed support.
+log('4/10 Cross-material generalization')
+rows=[]
+for m in MATS:
+    for scope in ['Full_domain','Common_speed_support']:
+        a=DATA[DATA.Material!=m]; b=DATA[DATA.Material==m]
+        if scope!='Full_domain': a=a[a.Vc_m_min.between(CL[0],CH[0])]; b=b[b.Vc_m_min.between(CL[0],CH[0])]
+        if len(a)<15 or len(b)<3: continue
+        for name in ['Ideal_Ra','RSM','XGBoost','Hybrid_XGB','Structural_fixed_alpha']:
+            p=point(b,fit_chain(a,1.))[:,3] if name=='Structural_fixed_alpha' else flat_predict(name,a,b)
+            rows.append({'Held_material':m,'Domain':scope,'Model':name,'n_train':len(a),**metrics(b.Ra_um,p)})
+LOMO=save('10_leave_one_material_out',rows)
+if len(LOMO):
+    LOMO[LOMO.Domain=='Full_domain'].pivot(index='Held_material',columns='Model',values='RMSE').plot.bar(figsize=(9,5)); plt.ylabel('LOMO RMSE (µm)'); plt.xticks(rotation=0); figure('06_LOMO')
+
+# 6. Exact SHAP of the complete chain, conditioned on each material; paired interventions.
+log('5/10 SHAP and structural interventions')
+shrows=[]; iv=[]
+for m in MATS:
+    a=TRAIN[TRAIN.Material==m]; b=TEST[TEST.Material==m]
+    bg=a[X].sample(min(40,len(a)),random_state=SEED).to_numpy(); samples=b[X].sample(min(NSHAP,len(b)),random_state=SEED).to_numpy()
+    def predict_m(x,m=m): return forward(np.asarray(x),props(m,len(x)),pack([BASE]))[0,:,3]
+    ex=shap.Explainer(predict_m,shap.maskers.Independent(bg),algorithm='exact',feature_names=X)(samples)
+    for k,c in enumerate(X): shrows.append({'Material':m,'Feature':c,'Mean_abs_SHAP_um':np.abs(ex.values[:,k]).mean(),'Mean_SHAP_um':ex.values[:,k].mean()})
+    shap.plots.beeswarm(ex,show=False,max_display=3); figure('07_SHAP_'+m.replace(' ','_'))
+    x=lhs(256,CL,CH,SEED+555); p=props(m,len(x))
+    for i,(low,high) in enumerate([(125.,145.),(.10,.20),(.7,1.3)]):
+        x0=x.copy(); x1=x.copy(); x0[:,i]=low; x1[:,i]=high
+        total=predict_m(x1)-predict_m(x0); truth=simulate(x1,m)[:,3]-simulate(x0,m)[:,3]
+        med=forward(x0,p,pack([BASE]))[0]
+        def fixed(z): return np.maximum(.02,physics(z)[2]+features(3,z,p,med[:,0],med[:,1],med[:,2])@BASE[3])
+        direct=fixed(x1)-fixed(x0)
+        iv.append({'Material':m,'Variable':X[i],'Low':low,'High':high,'Model_total_Ra_effect':total.mean(),'Simulator_total_Ra_effect':truth.mean(),'Effect_error':(total-truth).mean(),'Fixed_mediator_contrast':direct.mean(),'Remaining_path_effect':(total-direct).mean(),'MRR_effect':(physics(x1)[3]-physics(x0)[3]).mean()})
+SH=save('11_SHAP_importance',shrows); save('12_interventions',iv)
+SH.pivot(index='Feature',columns='Material',values='Mean_abs_SHAP_um').plot.bar(figsize=(8,4)); plt.ylabel('Mean |SHAP| (µm)'); plt.xticks(rotation=15); figure('08_SHAP_comparison')
+
+# 7. Cluster bootstrap: stratify by material; resample batches; propagate OOF node residuals.
+log('6/10 Predictive uncertainty and independent audit scenarios')
+OOF=np.empty((len(TRAIN),4))
+for i,j in CV: OOF[j]=residuals(TRAIN.iloc[j],fit_chain(TRAIN.iloc[i],ALPHA))
+POOL={m:OOF[TRAIN.Material.to_numpy()==m]-OOF[TRAIN.Material.to_numpy()==m].mean(axis=0) for m in MATS}
+fs,ys=node_data(TRAIN); groups={m:[] for m in MATS}
+for m in MATS:
+    for b in TRAIN.loc[TRAIN.Material==m,'Batch'].unique():
+        idx=np.flatnonzero(TRAIN.Batch.to_numpy()==b); groups[m].append([(A[idx].T@A[idx],A[idx].T@y[idx]) for A,y in zip(fs,ys)])
+def bootstrap(B,seed):
+    rng=np.random.default_rng(seed); chains=[]
+    for _ in range(B):
+        chosen=[groups[m][i] for m in MATS for i in rng.integers(0,len(groups[m]),len(groups[m]))]
+        chains.append([solve(sum(g[j][0] for g in chosen),sum(g[j][1] for g in chosen),ALPHA) for j in range(4)])
+    return pack(chains)
+BANK=bootstrap(BOPT,SEED+100); AUDIT=bootstrap(BAUD,SEED+900)
+def noisebank(m,B,seed): return POOL[m][np.random.default_rng(seed).integers(0,len(POOL[m]),B)]
+NO={m:noisebank(m,BOPT,SEED+200+j) for j,m in enumerate(MATS)}; NA={m:noisebank(m,BAUD,SEED+1000+j) for j,m in enumerate(MATS)}
+def scenario_arrays(x,m,bank,noise):
+    rpm,t,ideal,mrr=physics(x); F,T,W,R=np.moveaxis(forward(x,props(m,len(x)),bank,noise),-1,0); P=F*x[:,0][None,:]/60000
+    good=(W<=LIMITS['VB_mm'])&(T<=LIMITS['T_C'])&(P<=LIMITS['Power_kW'])&(rpm[None,:]<=LIMITS['RPM'])
+    return F,T,W,R,P,good,mrr,rpm,t
+def evaluate(x,m,bank,noise,lam=1.,chunk=128):
+    blocks=[]; x=np.atleast_2d(x).astype(float)
+    for i in range(0,len(x),chunk):
+        z=x[i:i+chunk]; F,T,W,R,P,G,mrr,rpm,t=scenario_arrays(z,m,bank,noise); mu=R.mean(0); sd=R.std(0,ddof=1); ql,qu=np.quantile(R,[.025,.975],axis=0)
+        d=pd.DataFrame(z,columns=X)
+        for c,v in {'Ra_mean_um':mu,'Ra_SD_um':sd,'Ra_low95_um':ql,'Ra_high95_um':qu,'Ra_risk_um':mu+lam*sd,'MRR_cm3_min':mrr,'Force_mean_N':F.mean(0),'T_mean_C':T.mean(0),'VB_mean_mm':W.mean(0),'Power_mean_kW':P.mean(0),'RPM':rpm,'Time_s':t,'P_joint_feasible':G.mean(0),'P_wear_ok':(W<=LIMITS['VB_mm']).mean(0),'P_temp_ok':(T<=LIMITS['T_C']).mean(0),'P_power_ok':(P<=LIMITS['Power_kW']).mean(0)}.items(): d[c]=v
+        blocks.append(d)
+    return pd.concat(blocks,ignore_index=True)
+rows=[]; intervals=[]
+for m in MATS:
+    b=TEST[TEST.Material==m].reset_index(drop=True); x=b[X].to_numpy(); e=evaluate(x,m,AUDIT,NA[m]); epi=forward(x,props(m,len(x)),AUDIT)[:,:,3]; covered=b.Ra_um.between(e.Ra_low95_um,e.Ra_high95_um)
+    rows.append({'Material':m,'n':len(b),'Nominal_coverage':.95,'Empirical_coverage':covered.mean(),'Mean_interval_width':(e.Ra_high95_um-e.Ra_low95_um).mean(),'Epistemic_SD':epi.std(0,ddof=1).mean(),'Predictive_SD':e.Ra_SD_um.mean()})
+    intervals.append(pd.concat([b[['Sample_ID','Material','Ra_um']],e[['Ra_mean_um','Ra_SD_um','Ra_low95_um','Ra_high95_um']]],axis=1))
+UNC=save('13_uncertainty_calibration',rows); save('14_holdout_intervals',pd.concat(intervals,ignore_index=True))
+
+# 8. Risk-aware constrained NSGA-II. Only Vc, feed, depth are decision variables.
+log('7/10 Risk-aware multi-objective optimization')
+def feasible(d): return d[d.P_joint_feasible>=P_TARGET-1e-12].copy()
+def pareto(d):
+    d=d.drop_duplicates(['Ra_risk_um','MRR_cm3_min']).sort_values(['Ra_risk_um','MRR_cm3_min'],ascending=[True,False]); keep=[]; best=-np.inf
+    for idx,v in zip(d.index,d.MRR_cm3_min):
+        if v>best+1e-10: keep.append(idx); best=v
+    return d.loc[keep].reset_index(drop=True)
+def hv(d,ref):
+    result=0.; prev=0.
+    for r,q in zip(pareto(d).Ra_risk_um,pareto(d).MRR_cm3_min):
+        if r<ref and q>prev: result+=(ref-r)*(q-prev); prev=q
+    return result
+if HAVE_PYMOO:
+    class Turning(Problem):
+        def __init__(self,m,lam):
+            self.m=m; self.lam=lam; lo,hi=bounds(m); super().__init__(n_var=3,n_obj=2,n_ieq_constr=1,xl=lo,xu=hi)
+        def _evaluate(self,x,out,*args,**kwargs):
+            _,_,_,R,_,G,mrr,_,_=scenario_arrays(x,self.m,BANK,NO[self.m]); out['F']=np.column_stack([R.mean(0)+self.lam*R.std(0,ddof=1),-mrr]); out['G']=(P_TARGET-G.mean(0))[:,None]
+fronts=[]; refs=[]; audits=[]; optrows=[]; runs=[]
+for j,m in enumerate(MATS):
+    lo,hi=bounds(m); sob=qmc.Sobol(d=3,scramble=True,seed=SEED+300+j); refx=np.vstack([qmc.scale(sob.random_base2(int(np.log2(REF))),lo,hi),np.array(list(product(*zip(lo,hi))))]); refbase=evaluate(refx,m,BANK,NO[m],0.)
+    hvref=max(10.,float((refbase.Ra_mean_um+max(RISKS)*refbase.Ra_SD_um).max())*1.1)
+    for lam in RISKS:
+        print(f' {m} | lambda={lam:g}',flush=True); rd=refbase.copy(); rd['Ra_risk_um']=rd.Ra_mean_um+lam*rd.Ra_SD_um; rf=pareto(feasible(rd)); rf['Material']=m; rf['Lambda']=lam; refs.append(rf); rr=[]
+        for run in range(RUNS):
+            seed=SEED+10000*j+100*int(lam*2)+run
+            if HAVE_PYMOO:
+                result=minimize(Turning(m,lam),NSGA2(pop_size=POP,crossover=SBX(prob=.9,eta=15),mutation=PM(eta=20),eliminate_duplicates=True),('n_gen',GEN),seed=seed,verbose=False); x=result.X; ne=result.algorithm.evaluator.n_eval
+                x=np.empty((0,3)) if x is None else np.atleast_2d(x)
+            else: x=lhs(POP*GEN,lo,hi,seed); ne=len(x)  # smoke test only
+            d=pareto(feasible(evaluate(x,m,BANK,NO[m],lam))) if len(x) else rd.iloc[:0].copy(); d['Material']=m; d['Lambda']=lam; d['Run']=run+1; rr.append(d); runs.append(d)
+            optrows.append({'Material':m,'Lambda':lam,'Run':run+1,'Algorithm':'NSGA-II' if HAVE_PYMOO else 'SMOKE_LHS','Evaluations':ne,'Feasible_nondominated':len(d),'Hypervolume':hv(d,hvref),'Reference_HV':hv(rf,hvref),'HV_reference_Ra':hvref})
+        nd=pareto(pd.concat(rr,ignore_index=True)); nd['Material']=m; nd['Lambda']=lam; fronts.append(nd)
+        cand=pd.concat([nd.assign(Origin='NSGA-II' if HAVE_PYMOO else 'SMOKE_LHS'),rf.assign(Origin='Sobol')],ignore_index=True).drop_duplicates(X)
+        if len(cand):
+            audit=evaluate(cand[X].to_numpy(),m,AUDIT,NA[m],lam); audit['Material']=m; audit['Lambda']=lam; audit['Origin']=cand.Origin.to_numpy(); audit['Opt_P_joint_feasible']=cand.P_joint_feasible.to_numpy(); audit['Audit_pass']=audit.P_joint_feasible>=P_TARGET-1e-12
+            keys=set(map(tuple,pareto(feasible(audit))[X].to_numpy())); audit['Audit_nondominated']=[tuple(x) in keys for x in audit[X].to_numpy()]; audits.append(audit)
+save('15_NSGA2_fronts',pd.concat(fronts,ignore_index=True)); save('16_Sobol_reference_fronts',pd.concat(refs,ignore_index=True)); save('17_optimization_runs',optrows); save('18_all_NSGA2_run_solutions',pd.concat(runs,ignore_index=True))
+if not audits: raise RuntimeError('No candidate solutions under assumed limits; review feasibility, do not fabricate results.')
+AUD=save('19_independent_scenario_audit',pd.concat(audits,ignore_index=True)); FR=save('20_audited_robust_Pareto',AUD[AUD.Audit_pass&AUD.Audit_nondominated].copy())
+for m in MATS:
+    plt.figure(figsize=(7,5))
+    for lam in RISKS:
+        d=FR[(FR.Material==m)&(FR.Lambda==lam)].sort_values('Ra_risk_um'); plt.plot(d.Ra_risk_um,d.MRR_cm3_min,'.-',ms=3,label=f'lambda={lam:g}')
+    plt.xlabel('Risk-adjusted Ra (µm)'); plt.ylabel('MRR (cm³/min)'); plt.title(m+' — simulated audited Pareto fronts'); plt.legend(); figure('09_front_'+m.replace(' ','_'))
+plt.figure(figsize=(7,5))
+for m in MATS:
+    d=FR[(FR.Material==m)&(FR.Lambda==1)].sort_values('Ra_risk_um'); plt.plot(d.Ra_risk_um,d.MRR_cm3_min,'.-',ms=3,label=m)
+plt.xlabel('Risk-adjusted Ra (µm), lambda=1'); plt.ylabel('MRR (cm³/min)'); plt.legend(); figure('10_material_fronts')
+
+# 9. TOPSIS and synthetic independent confirmation; not physical validation.
+log('8/10 TOPSIS, rank sensitivity and synthetic mechanism checks')
+def topsis(a,w):
+    z=a/np.maximum(np.linalg.norm(a,axis=0),1e-12); z*=np.array([w,1-w]); best=np.array([z[:,0].min(),z[:,1].max()]); worst=np.array([z[:,0].max(),z[:,1].min()]); dp=np.linalg.norm(z-best,axis=1); dm=np.linalg.norm(z-worst,axis=1); return np.divide(dm,dp+dm,out=np.full(len(dp),.5),where=dp+dm>1e-12)
+rank=[]; select=[]; stability=[]
+for (m,lam),d in FR.groupby(['Material','Lambda']):
+    d=d.copy().reset_index(drop=True); d['Candidate_ID']=[f'{m}|{lam:g}|{i+1}' for i in range(len(d))]; values=d[['Ra_risk_um','MRR_cm3_min']].to_numpy(); ranks=[]
+    for w in WEIGHTS:
+        v=d.copy(); v['Ra_weight']=w; v['MRR_weight']=1-w; v['TOPSIS_score']=topsis(values,w); v['Rank']=v.TOPSIS_score.rank(method='min',ascending=False).astype(int); ranks.append(v.Rank.to_numpy()); rank.append(v); select.append(v.sort_values(['Rank','Ra_risk_um','MRR_cm3_min'],ascending=[True,True,False]).iloc[0])
+    d['Mean_rank']=np.mean(ranks,axis=0); d['Rank_SD']=np.std(ranks,axis=0); d['Top1_frequency']=np.mean(np.array(ranks)==1,axis=0); stability.append(d)
+if rank:
+    save('21_TOPSIS_rankings',pd.concat(rank,ignore_index=True)); SEL=save('22_TOPSIS_selected',pd.DataFrame(select)); save('23_TOPSIS_rank_stability',pd.concat(stability,ignore_index=True))
+else: SEL=save('22_TOPSIS_selected',pd.DataFrame(columns=list(FR.columns)+['Ra_weight','MRR_weight','TOPSIS_score','Rank']))
+rows=[]; rng=np.random.default_rng(SEED+9911)
+for _,r in SEL.iterrows():
+    m=r.Material; x=np.tile(r[X].to_numpy(float),(1000,1)); rpm=physics(x)[0]; noise=rng.normal(size=(len(x),4))*np.sqrt(np.array([.045,.045,.075,.065])**2+np.array([.025,.025,.045,.035])**2)
+    for shift in [False,True]:
+        F,T,W,R=simulate(x,m,noise,shift=shift).T; P=F*x[:,0]/60000; good=(W<=LIMITS['VB_mm'])&(T<=LIMITS['T_C'])&(P<=LIMITS['Power_kW'])&(rpm<=LIMITS['RPM'])
+        rows.append({'Material':m,'Lambda':r.Lambda,'Ra_weight':r.Ra_weight,**dict(zip(X,x[0])),'Scenario':'Shifted_synthetic' if shift else 'Original_synthetic','Model_Ra_mean_um':r.Ra_mean_um,'Simulator_Ra_mean_um':R.mean(),'Simulator_Ra_SD_um':R.std(ddof=1),'Ra_mean_error_um':r.Ra_mean_um-R.mean(),'MRR_cm3_min':r.MRR_cm3_min,'Simulator_joint_feasibility':good.mean(),'Pass':good.mean()>=P_TARGET})
+save('24_synthetic_confirmation',rows)
+# Candidate ranges are summaries of selected points, NOT continuous feasible windows.
+rows=[]
+for (m,lam),d in SEL.groupby(['Material','Lambda']):
+    for c in X+['Ra_mean_um','MRR_cm3_min']: rows.append({'Material':m,'Lambda':lam,'Variable':c,'Min_selected':d[c].min(),'Max_selected':d[c].max()})
+save('25_selected_candidate_ranges',rows)
+
+# 10. Reproducibility and results export.
+log('9/10 Exporting tables, Excel, figures and model coefficients')
+save('26_external_validation_template',pd.DataFrame(columns=['Material','Study_ID','Run_ID',*X,'Nose_radius_mm','Diameter_mm','Length_mm','Tool_grade','Coating','Cooling','HB','k_W_mK','Force_N','T_C','VB_mm','Ra_um','MRR_measured_cm3_min','Source_DOI']))
+config={'seed':SEED,'mode':MODE,'smoke_test':SMOKE,'samples_per_material':N,'CV_folds':FOLDS,'bootstrap_opt':BOPT,'bootstrap_audit':BAUD,'population':POP,'generations':GEN,'runs':RUNS,'Sobol_samples':REF,'risks':RISKS,'weights':WEIGHTS,'joint_probability_target':P_TARGET,'limits':LIMITS,'diameter_mm':D,'length_mm':L,'nose_radius_mm':RADIUS,'selected_alpha':ALPHA,'best_overall_CV_model':str(SUMMARY.iloc[0].Model),'optimization_model':SELECTED,'shared_speed_support':[float(CL[0]),float(CH[0])],'provenance':'HYPOTHETICAL synthetic data; not empirically calibrated','software':{m:__import__(m).__version__ for m in ['numpy','pandas','scipy','sklearn','xgboost','catboost','shap','matplotlib']},'python':platform.python_version()}
+if HAVE_PYMOO: config['software']['pymoo']=__import__('pymoo').__version__
+(OUT/'configuration.json').write_text(json.dumps(config,indent=2))
+(OUT/'README.txt').write_text('''SYNTHETIC METHODOLOGICAL TESTBED ONLY.\nAll empirical process coefficients, material descriptors, noise distributions and limits are illustrative assumptions.\nMRR, spindle speed, time, power are analytical; no MRR ML model. Mean diameter D-ap provides annular volume/time consistency.\nThe smooth structural surrogate is selected by grouped CV within its model family; other models may outperform it.\nLOMO is only a three-grade stress test. Nominal properties are confounded with material identity.\nOOF residuals and grouped bootstrap uncertainty are propagated through the structural chain. Check coverage, not just R2.\nScenario feasibility is empirical and not a real-world 95% safety guarantee.\nTOPSIS ranks the audited Pareto union of NSGA-II and Sobol; simulator confirmation is not external experimental evidence.\nShifted simulator results indicate sensitivity to one hypothetical model shift. Candidate ranges are not certified machining windows.\nExternal validation template is deliberately empty. Do not report generated data as experimental.\nReferences: https://doi.org/10.1016/j.array.2026.101493\nhttps://support.toolingmetrics.com/en/library/reference/cutting-data/\nhttps://www.pymoo.org/algorithms/moo/nsga2.html\n''')
+with pd.ExcelWriter(OUT/'research_results.xlsx',engine='openpyxl') as writer:
+    for name,d in TABLES.items():
+        sheet=name[:31]; d.to_excel(writer,sheet_name=sheet,index=False); ws=writer.sheets[sheet]; ws.freeze_panes='A2'; ws.auto_filter.ref=ws.dimensions
+        for col in ws.columns: ws.column_dimensions[col[0].column_letter].width=min(40,max(12,len(str(col[0].value))+2))
+np.savez_compressed(OUT/'structural_models.npz',**{f'base_{i}':b for i,b in enumerate(BASE)},**{f'opt_{i}':b for i,b in enumerate(BANK)},**{f'audit_{i}':b for i,b in enumerate(AUDIT)},**{f'opt_noise_{i}':NO[m] for i,m in enumerate(MATS)},**{f'audit_noise_{i}':NA[m] for i,m in enumerate(MATS)})
+if '__file__' in globals() and Path(__file__).is_file(): shutil.copy2(__file__,OUT/'implementation.py')
+archive=shutil.make_archive(str(OUT),'zip',root_dir=OUT)
+log('10/10 COMPLETE — all results are synthetic')
+print(SUMMARY.to_string(index=False)); print('\nUncertainty calibration:'); print(UNC.to_string(index=False)); print('\nAudited Pareto points:',len(FR),'| TOPSIS selections:',len(SEL))
+if len(SEL): print('\nBalanced preference, lambda=1:\n',SEL[(SEL.Lambda==1)&(SEL.Ra_weight==.5)][['Material']+X+['Ra_mean_um','Ra_risk_um','MRR_cm3_min','P_joint_feasible']].to_string(index=False))
+print('\nOutput ZIP:',archive,flush=True)
+if IN_COLAB: files.download(archive)
