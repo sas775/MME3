@@ -1,8 +1,5 @@
-# ================================================================
+
 # ONE-CELL GOOGLE COLAB PIPELINE: AISI 1045, AISI 304, AA 6061-T6
-# Physics-guided structural learning | Ra minimization, MRR maximization
-# IMPORTANT: Synthetic methodological testbed; no empirical calibration.
-# ================================================================
 import os, sys, subprocess, importlib.util
 os.environ['OMP_NUM_THREADS']='2'; os.environ['OPENBLAS_NUM_THREADS']='2'; os.environ['MKL_NUM_THREADS']='2'
 SMOKE=os.getenv('TURNING_SMOKE')=='1'  # local developer test only
@@ -344,7 +341,7 @@ for m in MATS:
     d=FR[(FR.Material==m)&(FR.Lambda==1)].sort_values('Ra_risk_um'); plt.plot(d.Ra_risk_um,d.MRR_cm3_min,'.-',ms=3,label=m)
 plt.xlabel('Risk-adjusted Ra (µm), lambda=1'); plt.ylabel('MRR (cm³/min)'); plt.legend(); figure('10_material_fronts')
 
-# 9. TOPSIS and synthetic independent confirmation; not physical validation.
+# 9. TOPSIS and synthetic independent confirmation
 log('8/10 TOPSIS, rank sensitivity and synthetic mechanism checks')
 def topsis(a,w):
     z=a/np.maximum(np.linalg.norm(a,axis=0),1e-12); z*=np.array([w,1-w]); best=np.array([z[:,0].min(),z[:,1].max()]); worst=np.array([z[:,0].max(),z[:,1].min()]); dp=np.linalg.norm(z-best,axis=1); dm=np.linalg.norm(z-worst,axis=1); return np.divide(dm,dp+dm,out=np.full(len(dp),.5),where=dp+dm>1e-12)
